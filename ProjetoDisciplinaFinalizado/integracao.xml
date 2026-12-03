@@ -1,0 +1,439 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:rmi="http://www.mulesoft.org/schema/mule/rmi"
+	xmlns:json="http://www.mulesoft.org/schema/mule/json"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:spring="http://www.springframework.org/schema/beans" version="EE-3.9.5"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans-current.xsd
+http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/json http://www.mulesoft.org/schema/mule/json/current/mule-json.xsd
+http://www.mulesoft.org/schema/mule/rmi http://www.mulesoft.org/schema/mule/rmi/current/mule-rmi.xsd">
+
+	<!-- ================================================================== -->
+	<!-- Configuracoes (hosts e portas ficam em mule-app.properties)         -->
+	<!-- ================================================================== -->
+
+	<!-- Portal NewTec (formulario) e entrada do pedido -->
+	<http:listener-config name="HTTP_Listener_Configuration"
+		host="0.0.0.0" port="${portal.port}" doc:name="HTTP Listener Configuration" />
+
+	<!-- CEPService (UFSC): REST/JSON via HTTPS. Endereco publico e fixo (enunciado),
+		por isso fica aqui e nao em mule-app.properties. -->
+	<http:request-config name="HTTP_Request_CEP" protocol="HTTPS"
+		host="ws.homologacao.ufsc.br" port="443"
+		doc:name="HTTP Request Configuration - CEPService" />
+
+	<!-- Servico de comissao: Java RMI. Endereco e politica de seguranca conforme a
+		Documentacao de Acesso a Servicos (java_policy fica em src/main/app). -->
+	<rmi:connector name="RMI" securityPolicy="${app.home}/java_policy"
+		validateConnections="true"
+		jndiInitialFactory="com.sun.jndi.rmi.registry.RegistryContextFactory"
+		jndiProviderUrl="rmi://127.0.0.1:11099" doc:name="RMI" />
+
+	<!-- Servicos de estoque (IoT) dos fornecedores: REST/JSON via HTTPS. Enderecos
+		publicos e fixos (enunciado), por isso ficam aqui. -->
+	<http:request-config name="HTTP_Request_EstoqueStarkSystem"
+		protocol="HTTPS" host="starksystem.vercel.app" port="443"
+		doc:name="HTTP Request Configuration - Estoque StarkSystem" />
+	<http:request-config name="HTTP_Request_EstoqueBrRobotics"
+		protocol="HTTPS" host="brrobotics.vercel.app" port="443"
+		doc:name="HTTP Request Configuration - Estoque BrRobotics" />
+
+	<!-- Servico de nota fiscal: XML via POST/HTTP. Endereco fixo da Documentacao de
+		Acesso a Servicos, por isso nao fica em mule-app.properties. -->
+	<http:request-config name="HTTP_Request_NotaFiscal" host="127.0.0.1"
+		port="8903" doc:name="HTTP Request Configuration - Nota Fiscal" />
+
+	<!-- StarkSystemService: SOAP/XML -->
+	<http:request-config name="HTTP_Request_StarkSystem"
+		host="${starksystem.host}" port="${starksystem.port}"
+		doc:name="HTTP Request Configuration - StarkSystem" />
+
+	<!-- BrRoboticsService: REST/JSON -->
+	<http:request-config name="HTTP_Request_BrRobotics"
+		host="${brrobotics.host}" port="${brrobotics.port}"
+		doc:name="HTTP Request Configuration - BrRobotics" />
+
+	<!-- ================================================================== -->
+	<!-- Portal: serve o formulario (docroot/index.html e imagens)           -->
+	<!-- ================================================================== -->
+	<flow name="portalFlow">
+		<http:listener config-ref="HTTP_Listener_Configuration"
+			path="/*" doc:name="HTTP - portal" />
+		<http:static-resource-handler
+			resourceBase="${app.home}/docroot" doc:name="HTTP Static Resource Handler" />
+	</flow>
+
+	<!-- ================================================================== -->
+	<!-- Fluxo principal: recebe o pedido e o distribui aos fornecedores     -->
+	<!-- ================================================================== -->
+	<flow name="processarPedidoFlow">
+		<http:listener config-ref="HTTP_Listener_Configuration"
+			path="/tratarForm" allowedMethods="POST" doc:name="HTTP - tratarForm" />
+
+		<!-- formulario -> bean Pedido (valida os dados) -->
+		<component class="br.furb.dsc.Tratamento" doc:name="Tratamento do formulario" />
+		<logger message="PEDIDO RECEBIDO: #[payload]" level="INFO"
+			doc:name="Logger pedido" />
+
+		<!-- verifica o CEP: obtem endereco, bairro, cidade e UF (CEP invalido aborta o pedido) -->
+		<flow-ref name="verificarCEP" doc:name="Verificar CEP" />
+		<logger message="ENDERECO VALIDADO: #[payload]" level="INFO"
+			doc:name="Logger endereco" />
+
+		<!-- verifica o estoque dos fornecedores (IoT): se falhar, nenhum pedido e feito -->
+		<flow-ref name="verificarEstoque" doc:name="Verificar estoque" />
+		<logger
+			message="ESTOQUE (desconto de 5% da NewTec): StarkSystem=#[payload.isDescontoEstoqueStarkSystem()] | BrRobotics=#[payload.isDescontoEstoqueBrRobotics()]"
+			level="INFO" doc:name="Logger estoque" />
+
+		<!-- chama os dois fornecedores em paralelo; o enricher mantem o Pedido
+			como payload e guarda as respostas em Pedido.pecas -->
+		<enricher doc:name="Message Enricher">
+			<scatter-gather doc:name="Scatter-Gather fornecedores">
+				<flow-ref name="inserirPedidoStarkSystem" doc:name="StarkSystem (SOAP)" />
+				<flow-ref name="inserirPedidoBrRobotics" doc:name="BrRobotics (REST)" />
+			</scatter-gather>
+			<enrich source="#[payload]" target="#[payload.pecas]" />
+		</enricher>
+
+		<!-- desconto de 5% da NewTec sobre o total do fornecedor com estoque alto -->
+		<component class="br.furb.dsc.AplicarDescontoEstoque"
+			doc:name="Aplicar desconto de estoque" />
+
+		<!-- soma o que cobram os fornecedores: base de calculo da comissao -->
+		<component class="br.furb.dsc.TotaisFornecedores"
+			doc:name="Total dos fornecedores" />
+
+		<!-- comissao da NewTec (servico RMI) -->
+		<flow-ref name="calcularComissao" doc:name="Calcular comissao (RMI)" />
+		<logger message="COMISSAO: #[payload.detalheComissao]" level="INFO"
+			doc:name="Logger comissao" />
+
+		<!-- frete (aplicacao legada de linha de comando, a partir da UF do CEP) -->
+		<flow-ref name="calcularFrete" doc:name="Calcular frete (legado)" />
+		<logger
+			message="FRETE (#[payload.estado]): #[payload.valorFrete] | TOTAL A PAGAR: #[payload.valorTotal]"
+			level="INFO" doc:name="Logger frete e total" />
+
+		<!-- confirmacao: o usuario digita "sim" ou "nao" no teclado (console do Mule),
+			de forma sincrona; o navegador aguarda a resposta -->
+		<component class="br.furb.dsc.ConfirmacaoPedido"
+			doc:name="Confirmacao do pedido (console)" />
+
+		<choice doc:name="Pedido confirmado?">
+			<!-- SIM: persiste no banco da NewTec e prossegue para o cartao -->
+			<when expression="#[payload.isConfirmado()]">
+				<component class="br.furb.dsc.GravarPedidoNewTec"
+					doc:name="Gravar pedido (banco NewTec)" />
+				<logger
+					message="PEDIDO GRAVADO NA NEWTEC: codigo #[payload.codigoNewTec] (#[payload.status])"
+					level="INFO" doc:name="Logger gravacao" />
+
+				<flow-ref name="processarPagamento" doc:name="Pagamento com cartao" />
+				<logger
+					message="PAGAMENTO APROVADO (#[payload.operadora]): transacao #[payload.codigoTransacao] | taxa da operadora #[payload.valorTaxaOperadora]"
+					level="INFO" doc:name="Logger pagamento" />
+
+				<component class="br.furb.dsc.RegistrarPagamentoNewTec"
+					doc:name="Registrar pagamento (banco NewTec)" />
+
+				<!-- nota fiscal (com interruptor: ver notafiscal.habilitada) -->
+				<flow-ref name="emitirNotaFiscal" doc:name="Emitir nota fiscal" />
+
+				<logger
+					message="PEDIDO CONCLUIDO: NewTec #[payload.codigoNewTec] | transacao #[payload.codigoTransacao] | nota fiscal #[payload.numeroNotaFiscal] | total #[payload.valorTotal]"
+					level="INFO" doc:name="Logger resultado" />
+
+				<!-- pagina de conclusao exibida no navegador (HTML, com o link da nota fiscal) -->
+				<component class="br.furb.dsc.PaginaResultadoPedido"
+					doc:name="Pagina de resultado (HTML)" />
+				<set-property propertyName="Content-Type"
+					value="text/html; charset=UTF-8" doc:name="Content-Type" />
+			</when>
+
+			<!-- NAO: nada e gravado nem cobrado; o navegador volta ao formulario (Go Back) -->
+			<otherwise>
+				<logger message="PEDIDO CANCELADO: #[payload.motivoCancelamento]"
+					level="INFO" doc:name="Logger cancelamento" />
+				<component class="br.furb.dsc.PaginaCancelamento"
+					doc:name="Pagina de cancelamento (Go Back)" />
+				<set-property propertyName="Content-Type"
+					value="text/html; charset=UTF-8" doc:name="Content-Type" />
+			</otherwise>
+		</choice>
+
+		<!-- qualquer falha (validacao, fornecedor fora do ar, erro do servico)
+			aborta o processo e devolve o motivo ao usuario -->
+		<catch-exception-strategy doc:name="Catch Exception Strategy">
+			<logger message="ERRO NO PEDIDO: #[exception.message]" level="ERROR"
+				doc:name="Logger erro" />
+			<set-payload value="#[new br.furb.dsc.ErroUtil().descrever(exception)]"
+				doc:name="Mensagem de erro" />
+			<set-property propertyName="http.status" value="500"
+				doc:name="HTTP status 500" />
+			<set-property propertyName="Content-Type"
+				value="text/plain; charset=UTF-8" doc:name="Content-Type" />
+		</catch-exception-strategy>
+	</flow>
+
+	<!-- ================================================================== -->
+	<!-- Estoque (IoT) - REST/JSON                                           -->
+	<!-- GET https://starksystem.vercel.app:443/api  e                       -->
+	<!-- GET https://brrobotics.vercel.app:443/api   ->  {"desconto": 0|1}   -->
+	<!-- desconto 1 = estoque acima da media: 5% de desconto da NewTec       -->
+	<!-- ================================================================== -->
+	<sub-flow name="verificarEstoque">
+		<enricher doc:name="Estoque StarkSystem">
+			<processor-chain doc:name="Processor Chain">
+				<http:request config-ref="HTTP_Request_EstoqueStarkSystem"
+					path="/api" method="GET" doc:name="StarkSystem - estoque">
+					<http:success-status-code-validator values="0..599" />
+				</http:request>
+				<choice doc:name="Status 200?">
+					<when expression="#[message.inboundProperties['http.status'] == 200]">
+						<json:json-to-object-transformer
+							returnClass="java.util.HashMap" doc:name="JSON to Object" />
+					</when>
+					<otherwise>
+						<set-payload value="#[message.inboundProperties['http.status']]"
+							doc:name="Guardar status HTTP" />
+					</otherwise>
+				</choice>
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.estoqueStarkSystem]" />
+		</enricher>
+
+		<enricher doc:name="Estoque BrRobotics">
+			<processor-chain doc:name="Processor Chain">
+				<http:request config-ref="HTTP_Request_EstoqueBrRobotics"
+					path="/api" method="GET" doc:name="BrRobotics - estoque">
+					<http:success-status-code-validator values="0..599" />
+				</http:request>
+				<choice doc:name="Status 200?">
+					<when expression="#[message.inboundProperties['http.status'] == 200]">
+						<json:json-to-object-transformer
+							returnClass="java.util.HashMap" doc:name="JSON to Object" />
+					</when>
+					<otherwise>
+						<set-payload value="#[message.inboundProperties['http.status']]"
+							doc:name="Guardar status HTTP" />
+					</otherwise>
+				</choice>
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.estoqueBrRobotics]" />
+		</enricher>
+
+		<component class="br.furb.dsc.EstoqueResposta"
+			doc:name="Interpretar estoque (desconto 0 ou 1)" />
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- Nota fiscal - XML via POST/HTTP                                     -->
+	<!-- POST http://127.0.0.1:8903/gerarNotaFiscal  (text/xml; UTF-8)       -->
+	<!-- Resposta: numeroNotaFiscal + urlNotaFiscal; falha = 500 text/html   -->
+	<!--                                                                      -->
+	<!-- Interruptor: notafiscal.habilitada (mule-app.properties).           -->
+	<!-- Ligado por padrao (true, ou propriedade ausente). Somente o valor    -->
+	<!-- false desliga: nao chama o servico e mostra no console o XML que     -->
+	<!-- seria enviado. Ligado, emite a nota e grava o numero no pedido.     -->
+	<!-- ================================================================== -->
+	<sub-flow name="emitirNotaFiscal">
+		<choice doc:name="Servico de nota fiscal habilitado?">
+			<when expression="#['${notafiscal.habilitada}' != 'false']">
+				<enricher doc:name="Servico de Nota Fiscal">
+					<processor-chain doc:name="Processor Chain">
+						<component class="br.furb.dsc.NotaFiscalRequisicao"
+							doc:name="Montar XML da nota fiscal" />
+						<set-property propertyName="Content-Type"
+							value="text/xml; charset=UTF-8" doc:name="Content-Type" />
+						<http:request config-ref="HTTP_Request_NotaFiscal"
+							path="/gerarNotaFiscal" method="POST"
+							doc:name="Nota Fiscal - gerarNotaFiscal">
+							<!-- o servico explica a falha numa pagina HTML com status 500;
+								o corpo e lido para mostrar o motivo ao usuario -->
+							<http:success-status-code-validator values="0..599" />
+						</http:request>
+						<object-to-string-transformer doc:name="Object to String" />
+					</processor-chain>
+					<enrich source="#[payload]" target="#[payload.respostaNotaFiscal]" />
+				</enricher>
+				<component class="br.furb.dsc.NotaFiscalResposta"
+					doc:name="Interpretar resposta" />
+				<logger
+					message="NOTA FISCAL EMITIDA: numero #[payload.numeroNotaFiscal] | #[payload.urlNotaFiscal]"
+					level="INFO" doc:name="Logger nota fiscal" />
+				<component class="br.furb.dsc.RegistrarNotaFiscalNewTec"
+					doc:name="Registrar nota fiscal (banco NewTec)" />
+			</when>
+			<otherwise>
+				<component class="br.furb.dsc.NotaFiscalSimulada"
+					doc:name="Nota fiscal simulada (servico desativado)" />
+			</otherwise>
+		</choice>
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- Pagamento com cartao: roteia pela operadora escolhida no formulario -->
+	<!-- ================================================================== -->
+	<sub-flow name="processarPagamento">
+		<choice doc:name="Operadora do cartao">
+			<when expression="#[payload.operadora == 'MASTERCARD']">
+				<flow-ref name="pagamentoMastercard" doc:name="Mastercard" />
+			</when>
+			<when expression="#[payload.operadora == 'VISA']">
+				<flow-ref name="pagamentoVisa" doc:name="Visa" />
+			</when>
+			<otherwise>
+				<component class="br.furb.dsc.OperadoraInvalida"
+					doc:name="Operadora nao suportada" />
+			</otherwise>
+		</choice>
+		<!-- codigo da transacao e taxa da operadora (cobrado - recebido) -->
+		<component class="br.furb.dsc.AplicarPagamento"
+			doc:name="Aplicar resultado do pagamento" />
+	</sub-flow>
+
+	<!-- Mastercard Payment Service: socket TCP 127.0.0.1:8901 -->
+	<sub-flow name="pagamentoMastercard">
+		<enricher doc:name="Mastercard Payment Service">
+			<processor-chain doc:name="Processor Chain">
+				<component class="br.furb.dsc.PrepararPagamento"
+					doc:name="Dados do cartao + total a pagar" />
+				<component class="br.furb.dsc.PagamentoMasterCard"
+					doc:name="Mastercard (socket TCP 8901)" />
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.resultadoPagamento]" />
+		</enricher>
+	</sub-flow>
+
+	<!-- Visa Payment Service: socket TCP 127.0.0.1:8900 -->
+	<sub-flow name="pagamentoVisa">
+		<enricher doc:name="Visa Payment Service">
+			<processor-chain doc:name="Processor Chain">
+				<component class="br.furb.dsc.PrepararPagamento"
+					doc:name="Dados do cartao + total a pagar" />
+				<component class="br.furb.dsc.PagamentoVisa"
+					doc:name="Visa (socket TCP 8900)" />
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.resultadoPagamento]" />
+		</enricher>
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- Comissao da NewTec - Java RMI                                       -->
+	<!-- calcularValorComComissao(float) em rmi://127.0.0.1:11099/...        -->
+	<!-- Exige o JAR calculocomissao-service-*.jar no build path (pasta lib) -->
+	<!-- ================================================================== -->
+	<sub-flow name="calcularComissao">
+		<enricher doc:name="Servico de comissao (RMI)">
+			<processor-chain doc:name="Processor Chain">
+				<!-- o metodo recebe um float: o payload precisa ser exatamente um Float -->
+				<component class="br.furb.dsc.EntradaComissao"
+					doc:name="Total dos fornecedores -> float" />
+				<rmi:outbound-endpoint exchange-pattern="request-response"
+					method="calcularValorComComissao" methodArgumentTypes="float"
+					connector-ref="RMI"
+					address="rmi://127.0.0.1:11099/CalculoComissaoService"
+					responseTimeout="10000" doc:name="RMI - calcularValorComComissao" />
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.respostaComissao]" />
+		</enricher>
+		<component class="br.furb.dsc.ComissaoResposta"
+			doc:name="Interpretar retorno do RMI" />
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- Frete - aplicacao legada de linha de comando                        -->
+	<!-- calculoFrete-<so>-<arq> <UF>  ->  valor (formato americano) ou -1   -->
+	<!-- O caminho do executavel fica em mule-app.properties (frete.executavel) -->
+	<!-- ================================================================== -->
+	<sub-flow name="calcularFrete">
+		<component doc:name="Calculo de frete (legado)">
+			<singleton-object class="br.furb.dsc.CalculoFrete">
+				<property key="executavel" value="${frete.executavel}" />
+			</singleton-object>
+		</component>
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- CEPService - REST/JSON                                              -->
+	<!-- GET https://ws.homologacao.ufsc.br/CEPService/getCepInfo/{cep}      -->
+	<!-- 200 = JSON com uf, logradouro, bairro, localidade                   -->
+	<!-- 204 = CEP inexistente (sem corpo)                                   -->
+	<!-- ================================================================== -->
+	<sub-flow name="verificarCEP">
+		<enricher doc:name="Consulta CEPService">
+			<processor-chain doc:name="Processor Chain">
+				<http:request config-ref="HTTP_Request_CEP"
+					path="/CEPService/getCepInfo/#[payload.cep]" method="GET"
+					doc:name="CEPService - getCepInfo">
+					<!-- aceita qualquer status: o 204 (CEP invalido) e tratado abaixo -->
+					<http:success-status-code-validator values="0..599" />
+				</http:request>
+				<choice doc:name="Status 200?">
+					<when expression="#[message.inboundProperties['http.status'] == 200]">
+						<json:json-to-object-transformer
+							returnClass="java.util.HashMap" doc:name="JSON to Object" />
+					</when>
+					<otherwise>
+						<!-- sem dados: guarda o status HTTP para CepResposta explicar o erro -->
+						<set-payload value="#[message.inboundProperties['http.status']]"
+							doc:name="Guardar status HTTP" />
+					</otherwise>
+				</choice>
+			</processor-chain>
+			<enrich source="#[payload]" target="#[payload.cepInfo]" />
+		</enricher>
+		<component class="br.furb.dsc.CepResposta"
+			doc:name="Aplicar dados do CEP" />
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- StarkSystemService - SOAP/XML (reatores Solar e Ark)                -->
+	<!-- POST http://host:porta/StarkSystem/StarkSystemService               -->
+	<!-- ================================================================== -->
+	<sub-flow name="inserirPedidoStarkSystem">
+		<component class="br.furb.dsc.StarkSystemRequisicao"
+			doc:name="Montar envelope SOAP" />
+		<set-property propertyName="Content-Type"
+			value="text/xml; charset=UTF-8" doc:name="Content-Type" />
+		<http:request config-ref="HTTP_Request_StarkSystem"
+			path="/StarkSystem/StarkSystemService" method="POST"
+			doc:name="StarkSystemService - inserirPedido">
+			<!-- aceita qualquer status para que o corpo (SOAP Fault) seja lido
+				e a mensagem do servico seja devolvida ao usuario -->
+			<http:success-status-code-validator values="0..599" />
+		</http:request>
+		<object-to-string-transformer doc:name="Object to String" />
+		<component class="br.furb.dsc.StarkSystemResposta"
+			doc:name="Interpretar resposta SOAP" />
+	</sub-flow>
+
+	<!-- ================================================================== -->
+	<!-- BrRoboticsService - REST/JSON (robos domestico, medico, seguranca)  -->
+	<!-- POST http://host:porta/BrRobotics/rest/BrRoboticsService/inserirPedido -->
+	<!-- ================================================================== -->
+	<sub-flow name="inserirPedidoBrRobotics">
+		<component class="br.furb.dsc.BrRoboticsRequisicao"
+			doc:name="Montar requisicao" />
+		<json:object-to-json-transformer doc:name="Object to JSON" />
+		<set-property propertyName="Content-Type"
+			value="application/json; charset=UTF-8" doc:name="Content-Type" />
+		<http:request config-ref="HTTP_Request_BrRobotics"
+			path="/BrRobotics/rest/BrRoboticsService/inserirPedido" method="POST"
+			doc:name="BrRoboticsService - inserirPedido">
+			<!-- o servico responde {"erro:": "..."} com status 500 -->
+			<http:success-status-code-validator values="0..599" />
+		</http:request>
+		<json:json-to-object-transformer returnClass="java.util.HashMap"
+			doc:name="JSON to Object" />
+		<component class="br.furb.dsc.BrRoboticsResposta"
+			doc:name="Interpretar resposta JSON" />
+	</sub-flow>
+
+</mule>

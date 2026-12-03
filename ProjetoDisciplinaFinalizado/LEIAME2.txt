@@ -1,0 +1,206 @@
+=====================================================================
+ PROJETO INTEGRADO NEWTEC - MANUAL DE EXECUCAO (LEIAME)
+ Trabalho final - integracao via ESB (Mule 3.9)
+=====================================================================
+
+CONTEUDO DA ENTREGA
+-------------------
+projetointegrado/                  Projeto Mule (Anypoint Studio) - orquestracao completa
+servicos-auxiliares/
+  netbeans/BrRobotics/             Webservice REST (GlassFish 4.0) - com descontos
+  netbeans/StarkSystem/            Webservice SOAP (GlassFish 4.0) - com descontos
+  eclipse/calculocomissao-service/ Servico Java RMI de comissao (15%)
+  eclipse/visapayment-service/     Operadora Visa (socket TCP 8900) - sem alteracoes
+  eclipse/mastercardpayment-service/ Operadora Mastercard (socket TCP 8901) - sem alteracoes
+  executaveis/                     Jars prontos dos 3 servicos Eclipse acima
+  legado/notafiscal-service/       Servico legado de nota fiscal (.jar) + camada de compatibilidade JDK 17+
+  legado/calculoFrete/             Aplicacao legada de frete (binarios por SO + fonte .cpp)
+  banco-de-dados/                  Scripts DDL: NewTec.sql, BrRobotics.sql, StarkSystem.sql
+  testes/                          Testes executados (fontes e resultados)
+RELATORIO_TECNICO.md               Relatorio tecnico da integracao
+
+
+1. PRE-REQUISITOS E VERSOES
+---------------------------
+- JDK 8 (1.8)            : Mule ESB, Eclipse, NetBeans/GlassFish, servicos RMI e cartoes
+- JDK 17 ou superior     : somente para o servico legado de nota fiscal
+- Anypoint Studio 6.x com runtime Mule Server 3.9.5 EE (o mesmo dos servicos isolados;
+  o fluxo usa DataWeave, disponivel no runtime EE)
+- NetBeans 22 + GlassFish Server 4.0 + Java DB (Derby 10.x, porta 1527)
+- Eclipse (com m2e/Maven) para os servicos de comissao e cartoes
+- Acesso a internet: CEPService (UFSC), servico IoT de estoque (vercel.app),
+  Gmail (SMTPS 465) e Amazon S3
+- Conta AWS com um bucket S3 criado (ver secao 5.4)
+
+
+2. IMPORTACAO DOS PROJETOS
+--------------------------
+2.1 Anypoint Studio (Mule)
+    File > Import > Anypoint Studio > Anypoint Studio Project from File System
+    > selecionar a pasta projetointegrado (runtime 3.9.5 EE).
+    As bibliotecas ja estao dentro do projeto, em src/main/app/lib, e referenciadas
+    no .classpath com caminho relativo:
+      - derbyclient.jar (banco NewTec)
+      - poi-3.14-20160307.jar (relatorio Excel)
+      - calculocomissao-service-1.0.0-jar-with-dependencies.jar (interface RMI)
+    Se o Studio nao reconhecer, botao direito no jar > Build Path > Add to Build Path.
+
+2.2 NetBeans 22 (BrRobotics e StarkSystem)
+    File > Open Project > servicos-auxiliares/netbeans/BrRobotics (e StarkSystem).
+    Em Properties > Run, selecionar o servidor GlassFish Server 4.0.
+    (Se o NetBeans pedir para resolver o servidor, aponte para a instalacao do GlassFish 4.0.)
+
+2.3 Eclipse (comissao e cartoes)
+    File > Import > Maven > Existing Maven Projects > servicos-auxiliares/eclipse.
+    Alternativa sem IDE: usar os jars de servicos-auxiliares/executaveis (secao 4).
+
+
+3. CONFIGURACAO DOS BANCOS DE DADOS (Java DB / Derby)
+------------------------------------------------------
+NetBeans > Services > Databases > Java DB > Start Server e depois Create Database:
+    Banco         Usuario  Senha   Script
+    BrRobotics    root     root    servicos-auxiliares/banco-de-dados/BrRobotics.sql
+    StarkSystem   root     root    servicos-auxiliares/banco-de-dados/StarkSystem.sql
+    NewTec        root     root    servicos-auxiliares/banco-de-dados/NewTec.sql
+Conectar em cada banco (jdbc:derby://localhost:1527/<Banco>) > Execute Command >
+colar o script > Run SQL. A tabela e criada no schema ROOT como PEDIDOS.
+
+ATENCAO: se as tabelas ja existirem com a estrutura antiga (CODIGO NUMERIC sem
+geracao automatica), apague-as e recrie com os scripts (DROP TABLE pedidos).
+O CODIGO agora e gerado pelo banco (GENERATED ALWAYS AS IDENTITY).
+O banco da NewTec se chama "NewTec" (o servico isolado usava "NewTec2").
+
+
+4. ORDEM DE INICIALIZACAO DOS COMPONENTES
+-----------------------------------------
+ 1) Java DB (Derby) - porta 1527
+ 2) GlassFish 4.0 com BrRobotics e StarkSystem (NetBeans: Run/Deploy em cada projeto)
+    Teste rapido: http://127.0.0.1:8080/StarkSystem/StarkSystemService?wsdl
+ 3) Servico RMI de comissao (JDK 8) - porta 11099
+      java -jar servicos-auxiliares/executaveis/calculocomissao-service-1.0.0-jar-with-dependencies.jar
+      (ou no Eclipse: BootstrapCalculoComissaoServer > Run As > Java Application)
+ 4) Operadora Visa - porta 8900
+      java -jar servicos-auxiliares/executaveis/visapayment-service-1.0.0-jar-with-dependencies.jar
+ 5) Operadora Mastercard - porta 8901
+      java -jar servicos-auxiliares/executaveis/mastercardpayment-service-1.0.0-jar-with-dependencies.jar
+ 6) Servico legado de nota fiscal (JDK 17+) - porta 8903, abrir um cmd na pasta
+    servicos-auxiliares/legado/notafiscal-service e executar:
+      run-notafiscal-compat.bat        (Windows)   |   ./run-notafiscal-compat.sh (Linux/macOS)
+    Se o "java" do PATH nao for 17+, edite a variavel JAVA17 do script, p.ex.:
+      set JAVA17=C:\Program Files\Java\jdk-17\bin\java.exe
+    (O comando original "java -jar notafiscal-service-1.0.0-jar-with-dependencies.jar"
+     tambem sobe o servico, mas em JDK atuais o link do PDF sai como token=null -
+     ver secao 8.)
+ 7) Mule: no Studio, botao direito em projetointegrado > Run As > Mule Application
+ 8) Navegador: http://localhost:8085/
+
+
+5. CONFIGURACOES (src/main/app/mule-app.properties)
+---------------------------------------------------
+5.1 Portas e enderecos
+    Componente                      Endereco / porta
+    Portal NewTec (Mule)            http://localhost:8085/   (http.porta)
+    Formulario -> fluxo principal   POST http://localhost:8085/tratarForm
+    Relatorio manual                GET  http://localhost:8085/relatorio
+    CEPService (UFSC)               https://ws.homologacao.ufsc.br/CEPService/getCepInfo/{cep}
+    Estoque IoT                     https://starksystem.vercel.app/api , https://brrobotics.vercel.app/api
+    StarkSystem (SOAP)              http://127.0.0.1:8080/StarkSystem/StarkSystemService
+    BrRobotics (REST)               http://127.0.0.1:8080/BrRobotics/rest/BrRoboticsService/inserirPedido
+    Comissao (RMI)                  rmi://127.0.0.1:11099/CalculoComissaoService
+    Visa / Mastercard (TCP)         127.0.0.1:8900 / 127.0.0.1:8901 (fixos nas classes Pagamento*)
+    Nota fiscal (XML/HTTP)          http://127.0.0.1:8903/gerarNotaFiscal
+    Derby                           jdbc:derby://localhost:1527/{NewTec|BrRobotics|StarkSystem}
+
+5.2 Frete: frete.executavel = calculoFrete-win-x64.exe (Windows 64 bits).
+    Linux: calculoFrete-lnx-x64 | macOS: calculoFrete-osx-x64. Os binarios ficam em
+    src/main/app/frete. Em Linux/macOS, dar permissao: chmod +x src/main/app/frete/*
+
+5.3 E-mail: smtp.* e email.gerente usam as credenciais Gmail ja existentes nos
+    servicos isolados (newtec/relatorioexcel). O e-mail do cliente e o informado no
+    formulario. Para receber o relatorio em outro endereco, altere email.gerente.
+
+5.4 Amazon S3 (OBRIGATORIO PREENCHER):
+      s3.bucket    = nome do bucket criado no console AWS (S3 > Create bucket)
+      s3.regiao    = regiao do bucket (ex.: us-east-1, sa-east-1)
+      s3.accessKey = Access key ID de um usuario IAM com permissao s3:PutObject no bucket
+      s3.secretKey = Secret access key correspondente
+      s3.prefixo   = pedidos/   (os objetos ficam em pedidos/<codigo>.json)
+    Sem esses dados o fluxo e abortado na etapa do S3 com a mensagem
+    "Amazon S3 nao configurado..." (o pedido ja tera sido gravado no BD, ver secao 8).
+
+
+6. EXECUCAO DA INTEGRACAO
+-------------------------
+ 1) Acesse http://localhost:8085/ e preencha:
+    - quantidades dos robos (cada robo leva um reator Ark ou Solar);
+    - nome (ate 40 caracteres), e-mail, CPF/CNPJ e telefone (numeros), CEP (8 digitos,
+      ex.: 88036002) e numero/complemento;
+    - cartao: bandeira, nome SEM acentos (ex.: ROQUE BEZERRA), numero de 16 digitos
+      (Visa comeca com 4, ex.: 4234567890123456; Mastercard 51-55, ex.: 5348345354893654)
+      e validade futura MM/aaaa (ex.: 12/2030).
+ 2) Clique em "Realizar Pedido". O navegador fica aguardando.
+ 3) No CONSOLE do Anypoint Studio aparece o resumo do pedido e a pergunta:
+      Finalizar o pedido? Digite [sim] para confirmar ou [não] para cancelar:
+    Clique no console, digite sim (ou não) e pressione Enter.
+ 4) Com "sim": pagamento, nota fiscal, gravacao no BD, S3 e e-mail; o navegador mostra
+    os codigos, valores, comissao, frete, total e o link da nota fiscal (PDF).
+    Com "não": o navegador mostra "Pedido cancelado".
+ 5) Em seguida o gerente recebe por e-mail a planilha Relatorio_de_Vendas.xls com as
+    vendas do dia (tambem pode ser disparado em http://localhost:8085/relatorio).
+ Em qualquer falha (CEP invalido, servico fora do ar, cartao recusado, etc.) o processo
+ e abortado e o navegador mostra a mensagem de erro do servico que falhou.
+
+
+7. ALTERACOES REALIZADAS NOS SERVICOS ORIGINAIS (resumo; detalhes no relatorio)
+------------------------------------------------------------------------------
+- BrRobotics/StarkSystem (CalculoPedido): implementados os descontos por quantidade
+  (acima de 3 unidades) e B2B do enunciado. Projeto NetBeans montado com a infraestrutura
+  do material da aula 7 (build.xml/nbproject) + fontes da versao isolada + classe
+  BrRoboticsServiceConfig (@ApplicationPath "rest"); web.xml sem as servlets antigas.
+- Comissao RMI: taxa alterada de 10% (valor*1.1) para 15% (enunciado).
+- Mule: classes de todos os servicos isolados unificadas no pacote br.furb.dsc com um
+  unico Pedido; desconto de estoque corrigido de 10% para 5%; simulacoes
+  (SimulacaoInvocacao*, ObterPedidos fixo, frete fixo na NF, codigo aleatorio no Dao)
+  substituidas pelas chamadas reais; CEPService da UFSC (enunciado) no lugar da BrasilAPI;
+  InvocarProcesso respeita aspas em qualquer SO.
+- Novas classes no Mule: ConfirmarPedido (teclado), VerificarRespostaServico (erros HTTP),
+  PersistirPedidoS3 (S3).
+- Nota fiscal: .jar original intacto; camada de compatibilidade notafiscal-compat-jdk17.jar.
+- Visa e Mastercard (servidores Eclipse): sem alteracoes.
+
+
+8. PROBLEMAS CONHECIDOS E SOLUCOES
+----------------------------------
+- Link da nota fiscal com "token=null": o .jar original usa AES/CTS/PKCS5Padding, que os
+  JDKs atuais nao suportam. Use run-notafiscal-compat.bat/.sh (secao 4, item 6).
+- "Amazon S3 nao configurado" ou "S3 retornou HTTP 403": preencher/conferir s3.* e a
+  permissao s3:PutObject do usuario IAM; o relogio do PC deve estar correto (assinatura V4).
+- "CEPService ... HTTP 204": CEP inexistente. Erro de SSL/timeout no CEP: verificar a
+  internet/proxy; o servico e da UFSC (homologacao).
+- "Connection refused" em 8080/11099/8900/8901/8903: o servico correspondente nao foi
+  iniciado (secao 4).
+- "A coluna 'CODIGO' nao aceita valor nulo" nos fornecedores ou na NewTec: tabela antiga,
+  recriar com os scripts DDL.
+- "Falha ao conectar no banco da NewTec": Derby parado ou banco "NewTec" nao criado.
+- Cartao recusado: "ERRO 3004/4004" = validade vencida; "3003/4003" = nome com acento ou
+  numero; "3002/4002" = bandeira errada.
+- Frete: "Erro executando comando" = binario errado para o SO (frete.executavel) ou sem
+  permissao de execucao.
+- Confirmacao: se nada acontece apos "Realizar Pedido", olhe o console do Mule; a
+  pergunta fica aguardando a digitacao. Dois pedidos simultaneos sao confirmados um por vez.
+- Cancelamento ("não") e falhas apos a insercao nos fornecedores: os webservices da
+  BrRobotics/StarkSystem nao possuem operacao de estorno; os pedidos ja inseridos neles
+  permanecem. Falha apos o pagamento (NF, BD, S3, e-mail) nao estorna a transacao do cartao
+  (o protocolo das operadoras so permite ROLLBACK antes do COMMIT).
+- Gmail: se o envio falhar por autenticacao, a senha de app pode ter sido revogada;
+  gere outra em myaccount.google.com/apppasswords e atualize smtp.senha.
+
+
+9. TESTES (servicos-auxiliares/testes)
+--------------------------------------
+Os resultados dos testes executados estao em testes/resultados. Para repetir o teste de
+integracao (fora do Mule) com os servicos RMI, Visa, Mastercard, frete e nota fiscal no ar:
+  javac -d out -cp <poi>;<calculocomissao.jar> projetointegrado/src/main/java/br/furb/dsc/*.java
+  (compilar tambem as fontes dos webservices com testes/fontes/stubs-javaee)
+  java -cp out;... br.furb.dsc.SimulacaoFluxo <caminho do binario de frete> VISA 4234567890123456 0 1
+O que foi e o que nao foi testado esta descrito no RELATORIO_TECNICO.md (secao "Testes").

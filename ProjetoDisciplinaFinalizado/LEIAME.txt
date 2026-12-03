@@ -1,0 +1,160 @@
+=====================================================================
+ PROJETO APRIMORADO NEWTEC - REGISTRO DAS ALTERACOES
+ Servicos implementados nesta etapa: Amazon S3, relatorio Excel,
+ e-mails e descontos por quantidade de produtos
+=====================================================================
+
+Projeto Mule (Anypoint Studio): integracao/integracao
+Os arquivos "integracao.xml" e "mule-app.properties" que ficam na RAIZ desta
+pasta (fora do projeto) sao copias antigas e NAO foram alterados. Os arquivos
+usados pelo Studio sao os de integracao/integracao/src/main/app.
+
+Situacao: os novos componentes foram implementados e revisados estruturalmente
+(referencias entre fluxo, classes e propriedades conferidas). Conforme a
+orientacao desta etapa, NAO foram compilados, executados nem testados.
+
+
+1. FUNCIONALIDADES IMPLEMENTADAS
+--------------------------------
+(a) Amazon S3: apos a nota fiscal, o pedido consolidado e salvo no S3 como
+    pedidos/<codigo do pedido NewTec>.json.
+(b) Excel: planilha .xls com as vendas do dia (todas as colunas da tabela
+    PEDIDOS do banco NewTec), gerada com Apache POI 3.14.
+(c) E-mails (SMTPS/Gmail):
+    - ao cliente, quando a compra e concluida, com os dados do pedido, os valores
+      de cada fornecedor, a comissao, o frete, o total, o pagamento e o link da NF;
+    - ao gerente, com a planilha Excel em anexo (ao fim de cada pedido concluido,
+      de forma assincrona, e sob demanda em GET http://localhost:8085/relatorio).
+(d) Descontos por quantidade e B2B: calculados nos webservices dos fornecedores,
+    como exige o enunciado; o ESB passa a exibir o desconto B2B no console, na
+    pagina de resultado, no e-mail e no JSON do S3.
+
+
+2. ARQUIVOS ADICIONADOS
+-----------------------
+integracao/integracao/src/main/java/br/furb/dsc/
+  PersistirPedidoS3.java       gravacao do pedido no S3 (REST + AWS Signature V4)
+  EmailConfirmacaoPedido.java  corpo do e-mail ao cliente
+  ObterPedidosDoDia.java       consulta das vendas do dia (via NewTecDao)
+  GerarRelatorioVendas.java    planilha Excel (POI 3.14), estilos do relatorioexcel
+integracao/integracao/lib/
+  poi-3.14-20160307.jar        Apache POI (mesmo jar do material do professor)
+servicos-fornecedores/         (fora do projeto Mule; ver secao 6)
+  BrRobotics/src/java/com/brrobotics/negocio/CalculoPedido.java
+  StarkSystem/src/java/com/starksystem/negocio/CalculoPedido.java
+LEIAME.txt                     este arquivo
+RELATORIO_TECNICO_COMPLEMENTAR.md
+
+
+3. ARQUIVOS MODIFICADOS (todos dentro de integracao/integracao)
+---------------------------------------------------------------
+src/main/app/integracao.xml
+  - namespace smtps;
+  - no ramo "pedido confirmado", depois de "Emitir nota fiscal": chamadas a
+    salvarPedidoS3, enviarEmailCliente e, em <async>, enviarRelatorioVendas;
+  - novos sub-flows salvarPedidoS3, enviarEmailCliente, enviarRelatorioVendas e
+    o flow relatorioVendasFlow (GET /relatorio). Nada do que ja existia foi removido.
+src/main/app/mule-app.properties
+  - acrescentadas as propriedades email.* e s3.* (as existentes nao mudaram).
+src/main/java/br/furb/dsc/NewTecDao.java
+  - novo metodo listarPedidosDoDia() (SELECT * ... WHERE data_hora = hoje).
+    Justificativa: manter todo o acesso ao banco da NewTec na mesma classe.
+src/main/java/br/furb/dsc/PedidoPeca.java, PedidoRobo.java, PedidoReator.java
+  - getSubtotalItens() (soma dos totais por item devolvidos pelo fornecedor) e
+    getValorDescontoB2B() (subtotal - total cobrado pelo fornecedor).
+    Justificativa: exibir o desconto B2B, aplicado pelo webservice sobre o total.
+src/main/java/br/furb/dsc/ResumoPedido.java, PaginaResultadoPedido.java
+  - linhas "Subtotal dos itens" e "Desconto B2B do fornecedor", somente quando o
+    fornecedor aplicou o desconto. O restante da pagina e do resumo nao mudou.
+.classpath
+  - entrada lib/poi-3.14-20160307.jar (as entradas existentes nao mudaram).
+lib/LEIAME.txt
+  - inclusao do jar do POI na lista de bibliotecas.
+
+
+4. DEPENDENCIAS ADICIONAIS
+--------------------------
+- Apache POI 3.14 (poi-3.14-20160307.jar): ja incluido em lib/ e no .classpath.
+  E a mesma versao usada no servico isolado relatorioexcel (compativel com JDK 8
+  e com o Mule 3.9).
+- E-mail: transporte smtps do proprio Mule 3.9 (nenhum jar adicional).
+- S3: nenhuma. A assinatura AWS V4 usa somente classes do JDK 8.
+
+
+5. CONFIGURACAO (integracao/integracao/src/main/app/mule-app.properties)
+-------------------------------------------------------------------------
+5.1 Amazon S3 - OBRIGATORIO PREENCHER
+  1) Console AWS > S3 > Create bucket (anote o nome e a regiao, ex.: us-east-1).
+  2) Console AWS > IAM > Users > Create user; anexe uma politica que permita
+     s3:PutObject no bucket, por exemplo:
+       {"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+        "Action":"s3:PutObject","Resource":"arn:aws:s3:::NOME_DO_BUCKET/*"}]}
+  3) No usuario: Security credentials > Create access key.
+  4) Preencha:
+       s3.bucket=nome-do-bucket
+       s3.regiao=us-east-1
+       s3.accessKey=AKIA...
+       s3.secretKey=...
+       s3.prefixo=pedidos/
+  Enquanto algum valor comecar com "PREENCHER", o pedido e interrompido na
+  etapa do S3 com a mensagem "Amazon S3 nao configurado...".
+  O relogio do computador precisa estar correto (a assinatura V4 usa data/hora).
+  Para conferir: Console AWS > S3 > bucket > pasta pedidos/ > <codigo>.json.
+
+5.2 E-mail (ja preenchido com as credenciais dos servicos isolados)
+       email.smtp.host=smtp.gmail.com
+       email.smtp.porta=465
+       email.usuario=gustavowbaum@gmail.com
+       email.senha=hcht kfrs bjhi insc      (senha de app do Gmail)
+       email.gerente=gustavowbaum@gmail.com (destinatario do relatorio Excel)
+  O cliente recebe a confirmacao no e-mail digitado no formulario.
+  Se o Gmail recusar a autenticacao, gere outra senha de app e altere email.senha.
+
+5.3 Excel
+  Nenhuma configuracao adicional. Requer o banco NewTec no ar (mesma conexao do
+  NewTecDao: jdbc:derby://localhost:1527/NewTec, root/root) e a coluna DATA_HORA
+  da tabela PEDIDOS (ja existente em ddl/NewTec.sql).
+
+
+6. DESCONTOS POR QUANTIDADE - REGRAS E ONDE APLICAR
+---------------------------------------------------
+Regras (enunciado, "Regras de descontos para os fornecedores"), por unidade,
+quando a quantidade do item for ACIMA DE 3:
+  BrRobotics : Robo Domestico 25% | Robo de Seguranca 15% | Robo Medico 10%
+               B2B: 15% sobre o total, apos os descontos por quantidade
+  StarkSystem: Reator Solar 15% | Reator Ark 10%
+               B2B: 10% sobre o total, apos os descontos por quantidade
+Exemplo do enunciado (4 robos domesticos com reator solar):
+  0,85 x (900 x 0,75 x 4) + 0,9 x (1500 x 0,85 x 4)
+
+O enunciado determina que "os webservices dos fornecedores devem ser alterados
+para incluirem o calculo dos descontos". As versoes isoladas desses webservices
+ja tinham os pontos de extensao totalDoItem/totalDoPedido em CalculoPedido, que
+estavam vazios. Os arquivos em servicos-fornecedores/ implementam essas regras:
+substitua CalculoPedido.java em cada projeto NetBeans (BrRobotics e StarkSystem),
+no mesmo pacote, e faca Clean and Build + Deploy no GlassFish.
+
+O ESB NAO recalcula os descontos (evita desconto em dobro): ele ja usa os totais
+devolvidos pelos webservices. Os totais por item chegam com o desconto por
+quantidade; o total do fornecedor chega com o B2B. A nota fiscal ja rateava os
+descontos sobre o total entre os itens (NotaFiscalRequisicao.ratear), entao
+continua fechando com o valor cobrado. Depois vem o desconto de estoque de 5%
+da NewTec (AplicarDescontoEstoque, inalterado).
+
+
+7. OBSERVACOES E LIMITACOES
+---------------------------
+- Ordem no fluxo: o enunciado pede que o objeto no S3 contenha o numero da nota
+  fiscal e seja armazenado pelo numero do pedido; por isso o S3 vem depois da NF
+  (a Figura 1 o desenha antes da NF).
+- Com notafiscal.habilitada=false, o S3 e o e-mail sao executados sem numero/link
+  de NF (campos nulos no JSON e linha omitida no e-mail).
+- E-mail ao cliente e S3 sao sincronos: se falharem, o fluxo segue a regra do
+  projeto (aborta e mostra o erro), mas o pagamento e a NF ja terao ocorrido,
+  sem estorno (os servicos de cartao nao oferecem estorno apos o COMMIT).
+- O relatorio ao gerente e assincrono: uma falha nele aparece apenas no console.
+- Somente a operacao de armazenamento (PUT) no S3 foi implementada; o enunciado
+  nao preve leitura/recuperacao dos pedidos a partir do S3.
+- No Mule 3, os atributos "to" e "subject" do e-mail sao avaliados como uma
+  unica expressao MEL; por isso sao montados antes em variaveis.
+- target/classes contem compilacoes antigas; o Studio recompila ao executar.
